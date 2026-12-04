@@ -1,0 +1,22 @@
+{
+  "name": "kimi-lsp-bridge",
+  "version": "0.1.0",
+  "description": "LSP + ctags + tree-sitter code intelligence bridge for Kimi Code (multi-engine, Windows-first).",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "bin": {
+    "lsp-bridge": "./src/cli.mjs"
+  },
+  "scripts": {
+    "mcp:actions": "node src/mcp/lsp-actions.mjs",
+    "mcp:graph": "node src/mcp/code-graph.mjs",
+    "engine:lsp": "node src/engine/lsp-engine/index.mjs",
+    "engine:graph": "node src/engine/graph-engine/index.mjs",
+    "test": "node --test tests/unit.test.mjs"
+  },
+  "optionalDependencies": {
+    "koffi": "^2.0.0",
+    "kuzu": "^0.0.1"
+  }
+}

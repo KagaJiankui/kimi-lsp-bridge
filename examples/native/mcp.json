@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "lsp-actions": {
+      "command": "node",
+      "args": ["<abs-path>/kimi-lsp-bridge/src/mcp/lsp-actions.mjs"]
+    },
+    "code-graph": {
+      "command": "node",
+      "args": ["<abs-path>/kimi-lsp-bridge/src/mcp/code-graph.mjs"]
+    }
+  }
+}

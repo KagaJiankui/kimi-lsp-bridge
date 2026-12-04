@@ -1,0 +1,25 @@
+# Native fallback: hook declarations in config.toml (no plugin needed).
+# Replace <abs-path> with the absolute path to the kimi-lsp-bridge checkout.
+# The plugin route (kimi.plugin.json) declares these automatically; this file
+# is for users who prefer native config over /plugins install.
+
+[[hooks]]
+event = "UserPromptSubmit"
+command = "node <abs-path>/kimi-lsp-bridge/hooks/injector.mjs"
+timeout = 5
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "Edit|Write"
+command = "node <abs-path>/kimi-lsp-bridge/hooks/injector.mjs"
+timeout = 5
+
+[[hooks]]
+event = "Stop"
+command = "node <abs-path>/kimi-lsp-bridge/hooks/injector.mjs"
+timeout = 5
+
+[[hooks]]
+event = "PostCompact"
+command = "node <abs-path>/kimi-lsp-bridge/hooks/injector.mjs"
+timeout = 5

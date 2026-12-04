@@ -1,0 +1,63 @@
+{
+  "name": "kimi-lsp-bridge",
+  "version": "0.1.0",
+  "description": "LSP + ctags + tree-sitter code intelligence bridge: two MCP servers (lsp-actions, code-graph) plus hook-based context injection.",
+  "systemPromptPath": "./SYSTEM.md",
+  "sessionStart": { "skill": "lsp-bridge" },
+  "skills": "./skills/",
+  "mcpServers": {
+    "lsp-actions": {
+      "command": "node",
+      "args": ["./src/mcp/lsp-actions.mjs"],
+      "cwd": "./"
+    },
+    "code-graph": {
+      "command": "node",
+      "args": ["./src/mcp/code-graph.mjs"],
+      "cwd": "./"
+    }
+  },
+  "hooks": [
+    {
+      "event": "UserPromptSubmit",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "PreToolUse",
+      "matcher": "Edit|Write",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "SessionEnd",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "SubagentStart",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "Stop",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "PostCompact",
+      "command": "node ./hooks/injector.mjs",
+      "timeout": 5
+    }
+  ],
+  "interface": {
+    "displayName": "LSP Bridge",
+    "shortDescription": "LSP + ctags + tree-sitter code intelligence for Kimi Code"
+  }
+}

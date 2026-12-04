@@ -1,0 +1,89 @@
+# kimi-lsp-bridge configuration (clangd / rust-analyzer style).
+# Default: ~/.kimi-code/lsp-bridge/config.yaml  (or $KIMI_CODE_HOME/lsp-bridge/).
+# Missing file → built-in defaults below; missing model triples → deterministic fallback.
+
+lsp-bridge:
+  workspace_root: ""            # default = session cwd; set to pin a fixed root
+  graph_db: kuzu                # kuzu | memory (pure-JS fallback)
+
+  engines:
+    python:
+      # venv_auto: detect .venv / venv / env / .env under the workspace and
+      # export VIRTUAL_ENV to the Python servers (ty, ruff). None of them accept
+      # a venv path on the `server` subcommand, so env injection is the only
+      # lever. An activated env (VIRTUAL_ENV / CONDA_PREFIX) is inherited as-is.
+      venv_auto: true
+      venv_path: ""              # set to pin a specific environment
+      servers:
+        - name: ty
+          command: ty
+          args: [server]
+          roles: [definition, type_definition, references, hover, diagnostics, type_inference]
+          priority: 1
+        - name: ruff
+          command: ruff
+          args: [server]
+          roles: [lint, format, code_action]
+          priority: 2
+      lint_default: ruff
+      format_default: ruff
+
+    typescript:
+      servers:
+        - name: tsgo
+          command: tsgo
+          args: [--lsp, -stdio]
+          roles: [definition, type_definition, references, hover, diagnostics, type_inference]
+          priority: 1
+        - name: biome
+          command: biome
+          args: [lsp-proxy]
+          roles: [lint, format, code_action]
+          priority: 2
+      lint_default: biome
+      format_default: biome
+
+    rust:
+      servers:
+        - name: rust-analyzer
+          command: rust-analyzer
+          args: []
+          roles: [all]
+          priority: 1
+          realtime_type_inference: true
+      lint_default: rust-analyzer
+      format_default: rust-analyzer
+
+    markdown:
+      servers:
+        - name: marksman
+          command: marksman
+          args: [server]
+          roles: [definition, references, hover, completion]
+          priority: 1
+        - name: rumdl
+          command: rumdl
+          args: [server]
+          roles: [lint, format]
+          priority: 2
+      lint_default: rumdl
+      format_default: rumdl
+
+  hook:
+    inject_timeout_ms: 1000     # injector will not block the turn beyond this
+    deep_rules: true            # enable semantic rules (long fn, TODO, type mismatch)
+    diagnostic_threshold: 0     # PreToolUse guard: block Edit/Write when diagnostics >= N (0=off)
+
+  models:                       # optional; empty → deterministic heuristics
+    embedding:
+      endpoint: ""
+      model: ""
+      key: ""
+    reranker:
+      endpoint: ""
+      model: ""
+      key: ""
+    decision:
+      endpoint: ""
+      model: ""
+      key: ""
