@@ -26,7 +26,7 @@
 
 ```bash
 # 在 Kimi Code TUI 中
-/plugins install /d/Electronics/agent-plugins/kimi-lsp-bridge
+/plugins install <path-to>/kimi-lsp-bridge
 /reload
 ```
 
