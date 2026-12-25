@@ -35,9 +35,18 @@ export const FIELDS = {
 
 // Ordered best-first by precision for each family. `authoritative` means a
 // complete answer from this server can end the fan-out for that family.
+const TS_KNOWN = {
+  precision: 0.92,
+  cost: 2,
+  authoritative: ['definition', 'typeDefinition', 'references', 'hover', 'typeInference', 'signatureHelp', 'completion', 'diagnostics'],
+};
+
 const KNOWN = {
   'rust-analyzer': { precision: 0.95, cost: 2, authoritative: ['definition', 'typeDefinition', 'references', 'hover', 'typeInference', 'signatureHelp', 'completion', 'diagnostics'] },
-  tsgo: { precision: 0.92, cost: 2, authoritative: ['definition', 'typeDefinition', 'references', 'hover', 'typeInference', 'signatureHelp', 'completion', 'diagnostics'] },
+  tsgo: TS_KNOWN,
+  tsc: TS_KNOWN,
+  'typescript-go': TS_KNOWN,
+  'typescript-language-server': TS_KNOWN,
   ty: { precision: 0.9, cost: 1, authoritative: ['definition', 'typeDefinition', 'references', 'hover', 'typeInference', 'diagnostics'] },
   pyrefly: { precision: 0.9, cost: 2, authoritative: ['definition', 'typeDefinition', 'references', 'hover', 'typeInference', 'diagnostics'] },
   marksman: { precision: 0.75, cost: 1, authoritative: ['definition', 'references', 'hover', 'completion'] },

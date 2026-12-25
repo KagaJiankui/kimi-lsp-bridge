@@ -44,7 +44,10 @@ else if (sweep.scanned) onLog('info', `orphan sweep: ${sweep.scanned} record(s),
 const allServers = Object.values(runtime.config.engines ?? {}).flatMap((e) => e.servers ?? []);
 if (allServers.length) {
   try {
-    const probes = await probeAll(allServers, { rootPath: workspace });
+    const probes = await probeAll(allServers, {
+      rootPath: workspace,
+      initializationOptions: (server) => runtime.initializationOptionsFor(workspace, server),
+    });
     runtime.attachProbes(probes);
     const cachedCount = [...probes.values()].filter((p) => p.cached).length;
     onLog('info', `capabilities: probed ${probes.size} server(s), ${cachedCount} from cache`);

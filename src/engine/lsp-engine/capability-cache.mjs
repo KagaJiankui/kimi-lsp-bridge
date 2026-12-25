@@ -6,10 +6,10 @@
 // the cache lives inside the plugin directory (gitignored) next to the code it
 // describes.
 //
-// Invalidation is by binary fingerprint, not by name: a `ty` upgrade can change
-// which capabilities it advertises, and reusing a stale table would silently
-// mis-rank fusion. The fingerprint is (realpath, size, mtimeMs) of the binary
-// the launcher resolved — the same plan the daemon spawns.
+// Invalidation is by binary fingerprint plus initialize context, not by name:
+// a `ty` upgrade, or different argv / initializationOptions / client diagnostic
+// capabilities, can change which capabilities a server advertises. The binary
+// fingerprint is (realpath, size, mtimeMs, content sha) of the resolved binary.
 //
 // Storage: one compact binary file for all servers. A short JSON header plus a
 // zstd body (gzip fallback), mirroring the graph cache so there is one
@@ -31,7 +31,7 @@ export const CACHE_DIR = () => process.env.KIMI_LSP_CAPABILITY_DIR
   || path.join(__dirname, '..', '..', '..', '.cache');
 export const CACHE_FILE = () => path.join(CACHE_DIR(), 'capabilities.bin');
 
-const MAGIC = 'LSPCAP1';
+const MAGIC = 'LSPCAP2';
 const CODEC_ZSTD = 'zstd';
 const CODEC_GZIP = 'gzip';
 
@@ -49,10 +49,10 @@ function hasZstd() {
  *                                    gets a distinct key
  *   -> sha256(that 32-byte pair)  — one 16-hex-char key
  *
- * Hashing 10-40MB per engine start would be wasteful, so the content digest is
- * remembered per (path, size, mtime): if those are unchanged the bytes cannot
- * have changed in any way we could detect, and the previous digest is reused.
- * That keeps the strong guarantee without paying for it on the hot path.
+ * The content digest is computed on every call: size+mtime can stay identical
+ * across a same-size in-place rewrite (coarse timestamp granularity, or an
+ * explicitly preserved mtime), so memoizing by stat metadata would reuse a
+ * stale sha. Hashing the bytes is the only sound proof.
  *
  * @param {string} binaryPath resolved executable
  */
@@ -60,15 +60,7 @@ export function fingerprintBinary(binaryPath) {
   try {
     const real = fs.realpathSync(binaryPath);
     const st = fs.statSync(real);
-    const statKey = `${real.toLowerCase()}|${st.size}|${Math.round(st.mtimeMs)}`;
-
-    let contentHex = contentDigestCache.get(statKey);
-    if (!contentHex) {
-      contentHex = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
-      // Bounded: a handful of servers, but never let it grow unboundedly.
-      if (contentDigestCache.size > 64) contentDigestCache.clear();
-      contentDigestCache.set(statKey, contentHex);
-    }
+    const contentHex = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
 
     const content = Buffer.from(contentHex, 'hex');
     const meta = crypto.createHash('sha256')
@@ -89,8 +81,38 @@ export function fingerprintBinary(binaryPath) {
   }
 }
 
-/** statKey -> sha256 hex; see fingerprintBinary. */
-const contentDigestCache = new Map();
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    if (value[k] !== undefined) out[k] = canonicalJson(value[k]);
+  }
+  return out;
+}
+
+/** Stable digest of the initialize-affecting context (null when absent). */
+export function contextKey(context) {
+  if (context === null || context === undefined) return null;
+  let text;
+  try { text = JSON.stringify(canonicalJson(context)); } catch { text = String(context); }
+  if (text === undefined) return null;
+  return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+}
+
+function slotKey(binaryPath, ctxKey) {
+  return ctxKey ? `${binaryPath}\0${ctxKey}` : binaryPath;
+}
+
+function splitCacheArgs(a, b) {
+  let table = null;
+  let context = null;
+  for (const arg of [a, b]) {
+    if (arg instanceof Map) table = arg;
+    else if (arg !== null && arg !== undefined) context = arg;
+  }
+  return { table, context };
+}
 
 /** What we store per server: the advertised capabilities, already normalised. */
 export function normalizeProbe(probe) {
@@ -102,6 +124,8 @@ export function normalizeProbe(probe) {
   const flag = (name) => Boolean(caps[name] ?? td[name]);
 
   const diagnosticProvider = caps.diagnosticProvider ?? td.diagnosticProvider;
+  const diagnosticsPull = Boolean(diagnosticProvider);
+  const workspaceDiagnostics = diagnosticProvider?.workspaceDiagnostics === true;
   return {
     definition: flag('definitionProvider'),
     typeDefinition: flag('typeDefinitionProvider'),
@@ -119,10 +143,12 @@ export function normalizeProbe(probe) {
     semanticTokens: flag('semanticTokensProvider'),
     formatting: flag('documentFormattingProvider') || flag('documentRangeFormattingProvider'),
     workspaceSymbol: flag('workspaceSymbolProvider'),
-    // Diagnostics: push means the server publishes on its own (the LSP default,
-    // and not advertised as a flag); pull means it answers diagnostic/workspace.
-    diagnosticsPush: true,
-    diagnosticsPull: Boolean(diagnosticProvider?.workspaceDiagnostics || diagnosticProvider?.interFileDependencies),
+    // initialize advertises document pull but cannot prove push support. With
+    // no pull provider, retain push as the conservative document fallback.
+    diagnosticsPush: !diagnosticsPull,
+    diagnosticsPull,
+    diagnosticsWorkspace: workspaceDiagnostics,
+    workspaceDiagnostics,
     // Kept for reporting: which flags the server actually advertised, so a
     // stale-looking cache can be diagnosed without re-probing.
     advertised: Object.keys(caps).filter((k) => /Provider$/.test(k)).sort(),
@@ -176,8 +202,8 @@ function decompress(codec, data) {
 }
 
 /**
- * Load the whole table, keyed by binary path.
- * @returns {Map<string, {fingerprint: string, probe: object}>}
+ * Load the whole table, keyed by binary path plus optional context digest.
+ * @returns {Map<string, {path: string, fingerprint: string, context: string|null, probe: object}>}
  */
 export function loadTable() {
   const file = CACHE_FILE();
@@ -192,7 +218,14 @@ export function loadTable() {
   try { parsed = JSON.parse(decompress(head.header.codec, raw)); } catch { return out; }
   if (!parsed || parsed.magic !== MAGIC || !Array.isArray(parsed.entries)) return out;
   for (const e of parsed.entries) {
-    if (e?.path && e?.fingerprint && e?.probe) out.set(e.path, { fingerprint: e.fingerprint, probe: e.probe });
+    if (!e?.path || !e?.fingerprint || !e?.probe) continue;
+    const ctx = e.context ?? null;
+    out.set(slotKey(e.path, ctx), {
+      path: e.path,
+      fingerprint: e.fingerprint,
+      context: ctx,
+      probe: e.probe,
+    });
   }
   return out;
 }
@@ -202,13 +235,19 @@ export function saveTable(table) {
   const dir = path.dirname(file);
   try {
     fs.mkdirSync(dir, { recursive: true });
-    const entries = [...table.entries()].map(([p, v]) => ({ path: p, fingerprint: v.fingerprint, probe: v.probe }));
+    const entries = [...table.entries()].map(([key, v]) => ({
+      path: v.path ?? String(key).split('\0')[0],
+      context: v.context ?? null,
+      fingerprint: v.fingerprint,
+      probe: v.probe,
+    }));
     // Sorted so the file is stable across runs (easier to diff, and a no-op
     // rewrite produces identical bytes).
-    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    const body = JSON.stringify({ magic: MAGIC, v: 1, entries });
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1
+      : (a.context ?? '') < (b.context ?? '') ? -1 : (a.context ?? '') > (b.context ?? '') ? 1 : 0));
+    const body = JSON.stringify({ magic: MAGIC, v: 2, entries });
     const { codec, data } = compress(body);
-    const header = Buffer.from(JSON.stringify({ v: 1, codec, bytes: data.length, entries: entries.length }) + '\n', 'utf8');
+    const header = Buffer.from(JSON.stringify({ v: 2, codec, bytes: data.length, entries: entries.length }) + '\n', 'utf8');
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, Buffer.concat([header, data]));
     fs.renameSync(tmp, file);   // atomic; a torn cache is worse than a cold one
@@ -219,24 +258,29 @@ export function saveTable(table) {
 }
 
 /**
- * Look up a cached probe for this binary, returning null when the fingerprint
- * no longer matches (binary replaced or upgraded).
+ * Look up a cached probe for this binary and initialize context, returning
+ * null when the fingerprint or context no longer matches.
  */
-export function getCached(binaryPath, table = null) {
+export function getCached(binaryPath, tableOrContext = null, context = null) {
   const fp = fingerprintBinary(binaryPath);
   if (!fp) return null;
+  const { table, context: ctx } = splitCacheArgs(tableOrContext, context);
   const t = table ?? loadTable();
-  const hit = t.get(fp.path);
+  const ck = contextKey(ctx);
+  const hit = t.get(slotKey(fp.path, ck));
   if (!hit || hit.fingerprint !== fp.key) return null;
+  if ((hit.context ?? null) !== ck) return null;
   return hit.probe;
 }
 
-/** Store a probe result for this binary and persist the table. */
-export function putCached(binaryPath, probe, table = null) {
+/** Store a probe result for this binary and context, persisting the table. */
+export function putCached(binaryPath, probe, tableOrContext = null, context = null) {
   const fp = fingerprintBinary(binaryPath);
   if (!fp) return null;
+  const { table, context: ctx } = splitCacheArgs(tableOrContext, context);
   const t = table ?? loadTable();
-  t.set(fp.path, { fingerprint: fp.key, probe });
+  const ck = contextKey(ctx);
+  t.set(slotKey(fp.path, ck), { path: fp.path, fingerprint: fp.key, context: ck, probe });
   saveTable(t);
   return fp;
 }
@@ -245,8 +289,9 @@ export function putCached(binaryPath, probe, table = null) {
 export function pruneTable(table = null) {
   const t = table ?? loadTable();
   let removed = 0;
-  for (const p of [...t.keys()]) {
-    if (!fs.existsSync(p)) { t.delete(p); removed++; }
+  for (const [key, v] of [...t.entries()]) {
+    const p = v?.path ?? String(key).split('\0')[0];
+    if (!fs.existsSync(p)) { t.delete(key); removed++; }
   }
   if (removed) saveTable(t);
   return removed;
