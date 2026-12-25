@@ -55,8 +55,64 @@ function withTimeout(promise, ms, onTimeout) {
   let timer;
   return Promise.race([
     Promise.resolve(promise).finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(onTimeout()), ms); }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          reject(onTimeout());
+        } catch (err) {
+          reject(err);
+        }
+      }, ms);
+    }),
   ]);
+}
+
+// Families whose fusion needs every server's contribution: unions
+// (diagnostics/completion), merged locations (definition/typeDefinition/
+// references), field-level fusion (hover/typeInference) and most-complete
+// selection (signatureHelp). The fan-out waits for all of them; families
+// outside this set keep authoritative early-stop.
+const WAIT_ALL_FAMILIES = new Set([
+  'diagnostics', 'completion', 'references', 'hover', 'typeInference',
+  'definition', 'typeDefinition', 'signatureHelp',
+]);
+
+const DOCUMENT_DIAGNOSTIC_MODES = new Set(['auto', 'pull', 'push', 'both', 'off']);
+const WORKSPACE_DIAGNOSTIC_MODES = new Set(['auto', 'pull', 'off']);
+const PULL_DOCUMENT_MODES = new Set(['auto', 'pull', 'both']);
+
+function diagnosticsConfig(server) {
+  const raw = server?.diagnostics;
+  const cfg = raw && typeof raw === 'object' ? raw : {};
+  return {
+    document: DOCUMENT_DIAGNOSTIC_MODES.has(cfg.document) ? cfg.document : 'auto',
+    workspace: WORKSPACE_DIAGNOSTIC_MODES.has(cfg.workspace) ? cfg.workspace : 'auto',
+  };
+}
+
+function cachedDiagnostics(client, uri) {
+  const cached = client.diagnostics?.get?.(uri);
+  return Array.isArray(cached) ? cached : [];
+}
+
+async function pullDocumentDiagnostics(client, uri) {
+  const res = await client.documentDiagnostic(uri);
+  if (Array.isArray(res)) return res;
+  if (res?.kind === 'unchanged') {
+    const cached = client._pulledDiagnostics?.get?.(uri);
+    return Array.isArray(cached) ? cached : cachedDiagnostics(client, uri);
+  }
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+async function pullWorkspaceDiagnostics(client, uri) {
+  const res = await client.workspaceDiagnostic();
+  for (const item of res?.items ?? []) {
+    if (item?.uri !== uri) continue;
+    if (item.kind === 'unchanged') return cachedDiagnostics(client, uri);
+    return Array.isArray(item.items) ? item.items : [];
+  }
+  return null;
 }
 
 export class LspRuntime {
@@ -179,56 +235,74 @@ export class LspRuntime {
     return languageFromUri(uri);
   }
 
+  /** Match the options that _getDaemon will send for this server entry. */
+  initializationOptionsFor(workspace, server) {
+    for (const [language, eng] of Object.entries(this.config.engines ?? {})) {
+      if ((eng?.servers ?? []).includes(server)) {
+        return this._getProjectConfig(workspace, language).read().initializationOptions ?? {};
+      }
+    }
+    return {};
+  }
+
   // ---- multi-source fan-out ----
   //
   // Three disciplines, all of which the previous serial loop lacked:
   //   1. concurrent — total latency is the slowest server, not the sum;
   //   2. budgeted    — each server gets its own deadline, so one hung process
   //                    cannot hold the caller;
-  //   3. early stop  — once an authoritative server returns a complete answer,
-  //                    the remaining ones are not awaited at all.
+  //   3. early stop  — for families outside WAIT_ALL_FAMILIES, an authoritative
+  //                    complete answer abandons the remaining servers; union,
+  //                    field-level and most-complete families wait for all.
   // A server that fails or times out is parked for a short cooldown instead of
   // being retried on every call.
   async _fanOut(workspace, language, servers, family, fn, { timeoutMs = DEFAULT_QUERY_TIMEOUT_MS } = {}) {
     const ordered = orderServers(servers, family);
-    const entries = [];
-    let decided = false;
+    if (ordered.length === 0) return [];
+    const waitAll = WAIT_ALL_FAMILIES.has(family);
+    const entries = new Array(ordered.length);
 
     const run = async ({ server, caps }) => {
       if (this._isCoolingDown(server.name, workspace)) {
-        return { server: server.name, config: server, error: 'temporarily disabled after failures' };
+        return { server: server.name, config: server, caps, error: 'temporarily disabled after failures' };
       }
       try {
         const d = await this._getDaemon(workspace, language, server);
-        const result = await withTimeout(fn(d), timeoutMs, () => {
+        const result = await withTimeout(fn(d, server), timeoutMs, () => {
           throw new Error(`timed out after ${timeoutMs}ms`);
         });
         this._recordSuccess(server.name, workspace);
         return { server: server.name, config: server, caps, result };
       } catch (err) {
         this._recordFailure(server.name, workspace);
-        return { server: server.name, config: server, error: err.message };
+        return { server: server.name, config: server, caps, error: err.message };
       }
     };
 
-    // Settle-as-they-arrive so an authoritative answer can stop the wait.
+    // Entries are written into fixed slots so the result order follows
+    // `ordered`. The returned array is a fresh snapshot: a late run after an
+    // authoritative early stop can only touch the internal slot array.
     await new Promise((resolve) => {
       let pending = ordered.length;
-      if (pending === 0) return resolve();
-      for (const item of ordered) {
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      ordered.forEach((item, index) => {
         run(item).then((entry) => {
-          entries.push(entry);
-          if (!decided && entry.result && entry.caps?.authoritative && isComplete(family, entry.result)) {
-            decided = true;
-            resolve();               // stop waiting; slower servers are abandoned
+          entries[index] = entry;
+          if (!waitAll && entry.result && entry.caps?.authoritative && isComplete(family, entry.result)) {
+            settle();               // stop waiting; slower servers are abandoned
             return;
           }
-          if (--pending === 0) resolve();
+          if (--pending === 0) settle();
         });
-      }
+      });
     });
 
-    return entries;
+    return entries.filter((entry) => entry !== undefined);
   }
 
   _isCoolingDown(server, workspace) {
@@ -282,6 +356,81 @@ export class LspRuntime {
     return fuseHover(entries);
   }
 
+  /**
+   * Collect diagnostics for one server: sync first, then document pull when
+   * enabled/advertised, workspace pull only when advertised, and finally the
+   * publishDiagnostics buffer for this sync round.
+   */
+  async _collectServerDiagnostics(d, uri, server, label = 'diagnostics') {
+    const { document: docMode, workspace: wsMode } = diagnosticsConfig(server);
+    const serverName = server?.name ?? 'server';
+
+    return d.withBusy(async (client) => {
+      let text;
+      try {
+        text = this._readText(uri);
+      } catch (err) {
+        this.onLog('warn', `${label}: ${serverName} could not read ${uri}: ${err.message}`);
+        return [];
+      }
+
+      // Sync the buffer before any diagnostics query: pull servers need the
+      // document open and push servers only publish after didOpen/didChange.
+      return client.didOpenAnd(uri, text, async () => {
+        const supportsDocPull = Boolean(client.supportsDocumentDiagnostic)
+          && typeof client.documentDiagnostic === 'function';
+        const supportsWsPull = Boolean(client.supportsWorkspaceDiagnostic)
+          && typeof client.workspaceDiagnostic === 'function';
+
+        const collectPush = async () => {
+          // publishDiagnostics is asynchronous; didChange clears the buffer so
+          // this waits for a publish from the sync round above. An empty array
+          // is a valid answer and ends the wait immediately.
+          const deadline = Date.now() + 600;
+          const published = client.publishedDiagnostics ?? client.diagnostics;
+          let got = published?.get?.(uri);
+          while (!Array.isArray(got) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 30));
+            got = published?.get?.(uri);
+          }
+          return Array.isArray(got) ? got : [];
+        };
+
+        // 1. Document pull has priority over workspace pull.
+        if (PULL_DOCUMENT_MODES.has(docMode) && supportsDocPull) {
+          try {
+            const items = await pullDocumentDiagnostics(client, uri);
+            if (docMode === 'both') return [...items, ...(await collectPush())];
+            return items;
+          } catch (err) {
+            this.onLog('warn', `${label}: ${serverName} document pull failed: ${err.message}; falling back to push`);
+            return collectPush();
+          }
+        }
+
+        // 2. Workspace pull is only a fallback for document:auto without
+        //    document pull support; document:off never leaks through it.
+        if (docMode === 'auto' && wsMode !== 'off' && supportsWsPull) {
+          try {
+            const items = await pullWorkspaceDiagnostics(client, uri);
+            if (items !== null) return items;
+          } catch (err) {
+            this.onLog('warn', `${label}: ${serverName} workspace pull failed: ${err.message}`);
+          }
+        }
+
+        // 3. Push buffer: explicit push/both, auto without pull support, and
+        //    the fallback path for an explicit pull that could not run.
+        if (docMode !== 'off' && docMode !== 'pull') return collectPush();
+        if (docMode === 'pull' && !supportsDocPull) {
+          this.onLog('warn', `${label}: ${serverName} document pull unsupported; falling back to push`);
+          return collectPush();
+        }
+        return [];
+      });
+    });
+  }
+
   async diagnostics(workspace, uri) {
     const lang = this.languageOf(uri);
     // Not every language has a server dedicated to diagnostics: markdown uses
@@ -295,30 +444,8 @@ export class LspRuntime {
       via = 'lint';
     }
 
-    const collect = (d) => d.withBusy(async (client) => {
-      const pull = client.supportsWorkspaceDiagnostic;
-      if (pull) {
-        try {
-          const res = await client.workspaceDiagnostic();
-          for (const it of res?.items ?? []) if (it.uri === uri) return it.items ?? [];
-        } catch { /* fall through to the buffer */ }
-      }
-      try {
-        const text = this._readText(uri);
-        await client.didOpenAnd(uri, text, async () => {});
-        // publishDiagnostics is asynchronous; a fixed wait was too short for
-        // linters on large files.
-        const deadline = Date.now() + 600;
-        while (Date.now() < deadline) {
-          const got = client.diagnostics.get(uri);
-          if (got && got.length > 0) break;
-          await new Promise((r) => setTimeout(r, 30));
-        }
-      } catch { /* ignore */ }
-      return client.diagnostics.get(uri) ?? [];
-    });
-
-    const entries = await this._fanOut(workspace, lang, servers, 'diagnostics', (d) => collect(d));
+    const collect = (d, server) => this._collectServerDiagnostics(d, uri, server, 'diagnostics');
+    const entries = await this._fanOut(workspace, lang, servers, 'diagnostics', (d, server) => collect(d, server));
     // Diagnostics are a union, not a contest: every server's findings matter.
     const fused = fuseDiagnostics(entries.map((e) => ({
       server: e.server, diagnostics: Array.isArray(e.result) ? e.result : [], error: e.error,
@@ -332,7 +459,19 @@ export class LspRuntime {
     const out = [];
     for (const s of servers) {
       const d = await this._getDaemon(workspace, lang, s);
-      const actions = await this._withOpen(d, uri, (c) => c.codeAction(uri, range, only));
+      const { document: docMode } = diagnosticsConfig(s);
+      const actions = await this._withOpen(d, uri, async (c) => {
+        if (PULL_DOCUMENT_MODES.has(docMode) && c.supportsDocumentDiagnostic
+          && typeof c.documentDiagnostic === 'function') {
+          try {
+            await withTimeout(c.documentDiagnostic(uri), DEFAULT_QUERY_TIMEOUT_MS, () =>
+              new Error(`timed out after ${DEFAULT_QUERY_TIMEOUT_MS}ms`));
+          } catch (err) {
+            this.onLog('warn', `codeAction: ${s.name} document pull failed: ${err.message}`);
+          }
+        }
+        return c.codeAction(uri, range, only);
+      });
       if (Array.isArray(actions)) out.push({ server: s.name, actions });
     }
     return fuseCodeActions(out);
@@ -359,18 +498,7 @@ export class LspRuntime {
     if (!lintServer) return [];
     const d = await this._getDaemon(workspace, lang, lintServer);
     await d.ensureStarted();
-    const diags = await d.withBusy(async (client) => {
-      if (client.supportsWorkspaceDiagnostic) {
-        try {
-          const res = await client.workspaceDiagnostic();
-          for (const it of res?.items ?? []) if (it.uri === uri) return it.items ?? [];
-        } catch { /* ignore */ }
-      }
-      const text = this._readText(uri);
-      await client.didOpenAnd(uri, text, async () => {});
-      await new Promise((r) => setTimeout(r, 50));
-      return client.diagnostics.get(uri) ?? [];
-    });
+    const diags = await this._collectServerDiagnostics(d, uri, lintServer, 'lint');
     return { server: lintServer.name, diagnostics: diags };
   }
 
