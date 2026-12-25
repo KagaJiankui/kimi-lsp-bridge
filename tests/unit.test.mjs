@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  resolveLauncher, findExecutable, unwrapWindowsShim,
+  resolveLauncher, resolveLauncherAsync, findExecutable, unwrapWindowsShim,
   quoteWinArg, buildCommandLine,
 } from '../src/lib/launcher.mjs';
 import { detectPythonEnvironment } from '../src/engine/lsp-engine/python-env.mjs';
@@ -29,8 +29,11 @@ import { MonostableRefresher } from '../src/engine/graph-engine/refresh-schedule
 import { initProcessInfo, commandLineMatches } from '../src/lib/process-info.mjs';
 import { sweepOrphans } from '../src/engine/lsp-engine/orphan-sweeper.mjs';
 import { writeChild, readChildren } from '../src/lib/registry.mjs';
-import { normalizeProbe, familiesFromProbe, fingerprintBinary } from '../src/engine/lsp-engine/capability-cache.mjs';
+import { normalizeProbe, familiesFromProbe, fingerprintBinary, getCached, putCached } from '../src/engine/lsp-engine/capability-cache.mjs';
 import { capabilitiesFor as capsFor2 } from '../src/engine/lsp-engine/capability.mjs';
+import { LspClient } from '../src/engine/lsp-engine/client.mjs';
+import { LspRuntime } from '../src/engine/lsp-engine/runtime.mjs';
+import { resolveServerBinary } from '../src/engine/lsp-engine/capability-probe.mjs';
 
 import { capabilitiesFor, orderServers } from '../src/engine/lsp-engine/capability.mjs';
 import {
@@ -586,7 +589,7 @@ test('config: markdown has no diagnostics server but does have a lint one', () =
 test('config: languages with a dedicated diagnostics server are unaffected', () => {
   const cfg = loadConfig();
   assert.deepEqual(serversFor(cfg, 'python', 'diagnostics').map((s) => s.name), ['ty']);
-  assert.deepEqual(serversFor(cfg, 'typescript', 'diagnostics').map((s) => s.name), ['tsgo']);
+  assert.deepEqual(serversFor(cfg, 'typescript', 'diagnostics').map((s) => s.name), ['tsc', 'biome']);
   assert.deepEqual(serversFor(cfg, 'rust', 'diagnostics').map((s) => s.name), ['rust-analyzer']);
 });
 
@@ -1364,4 +1367,253 @@ test('cooldown: realPath returns the spelling that stat can use', () => {
   const real = c.realPath(key);
   assert.ok(real, 'must resolve to a real path');
   assert.equal(real.split(sep()).join('/').toLowerCase(), 'd:/ws/a.md');
+});
+
+
+// ---- diagnostic negotiation, cache context, and runtime fusion ----
+
+function stubConnection(request) {
+  return {
+    onNotification() {},
+    onRequest() {},
+    notify() {},
+    request,
+  };
+}
+
+test('client: document pull advertises capability and caches full/unchanged results', async () => {
+  const requests = [];
+  let pulls = 0;
+  const diagnostic = { code: 2322, message: 'type mismatch', range: { start: { line: 0, character: 6 } } };
+  const client = new LspClient({
+    connection: stubConnection(async (method, params) => {
+      requests.push({ method, params });
+      if (method === 'initialize') return {
+        capabilities: { diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false } },
+      };
+      if (method === 'textDocument/diagnostic') {
+        pulls++;
+        return pulls === 1
+          ? { kind: 'full', resultId: 'r1', items: [diagnostic] }
+          : { kind: 'unchanged', resultId: 'r1' };
+      }
+      throw new Error(`unexpected ${method}`);
+    }),
+    rootPath: process.cwd(), languageId: 'typescript',
+  });
+  await client.initialize();
+  const init = requests.find((r) => r.method === 'initialize');
+  assert.deepEqual(init.params.capabilities.textDocument.diagnostic, {
+    dynamicRegistration: false, relatedDocumentSupport: false,
+  });
+  assert.equal(client.supportsDocumentDiagnostic, true);
+  assert.equal(client.supportsWorkspaceDiagnostic, false);
+  assert.deepEqual(await client.documentDiagnostic('file:///bad.ts'), [diagnostic]);
+  assert.deepEqual(await client.documentDiagnostic('file:///bad.ts'), [diagnostic]);
+  const secondPull = requests.filter((r) => r.method === 'textDocument/diagnostic')[1];
+  assert.equal(secondPull.params.previousResultId, 'r1');
+});
+
+test('capability-cache: document pull and workspace pull are normalized independently', () => {
+  const p = normalizeProbe({ capabilities: {
+    diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false },
+  } });
+  assert.equal(p.diagnosticsPull, true);
+  assert.equal(p.diagnosticsPush, false);
+  assert.equal(p.diagnosticsWorkspace, false);
+});
+
+test('capability-cache: initialize contexts coexist without cross-context hits', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capctx-'));
+  const previous = process.env.KIMI_LSP_CAPABILITY_DIR;
+  process.env.KIMI_LSP_CAPABILITY_DIR = dir;
+  try {
+    const bin = path.join(dir, 'fake.exe');
+    fs.writeFileSync(bin, 'x');
+    const table = new Map();
+    const ts7 = { args: ['--lsp', '--stdio'], initializationOptions: { strict: true } };
+    const ts6 = { args: ['--stdio'], initializationOptions: { strict: false } };
+    putCached(bin, { marker: 'ts7' }, table, ts7);
+    putCached(bin, { marker: 'ts6' }, table, ts6);
+    assert.equal(getCached(bin, table, ts7).marker, 'ts7');
+    assert.equal(getCached(bin, table, ts6).marker, 'ts6');
+    assert.equal(getCached(bin, table, { args: ['--other'] }), null);
+    assert.equal(getCached(bin, table, {
+      initializationOptions: { strict: true }, args: ['--lsp', '--stdio'],
+    }).marker, 'ts7', 'object key order must not change the cache key');
+  } finally {
+    if (previous === undefined) delete process.env.KIMI_LSP_CAPABILITY_DIR;
+    else process.env.KIMI_LSP_CAPABILITY_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runtime: diagnostics waits for and fuses fast pull with slower push', async () => {
+  const typeDiagnostic = { code: 2322, message: 'type mismatch', severity: 1, range: { start: { line: 0, character: 6 } } };
+  const lintDiagnostic = { code: 'lint/noDebugger', message: 'debugger', severity: 2, range: { start: { line: 1, character: 0 } } };
+  const config = { engines: { typescript: { servers: [
+    { name: 'tsc', roles: ['diagnostics'], priority: 1 },
+    { name: 'biome', roles: ['diagnostics'], priority: 2 },
+  ] } } };
+  const runtime = new LspRuntime({ config });
+  runtime._readText = () => 'const n: number = "x";\ndebugger;\n';
+  runtime._getDaemon = async (_workspace, _language, server) => ({
+    async withBusy(fn) {
+      if (server.name === 'tsc') {
+        return fn({
+          supportsDocumentDiagnostic: true,
+          supportsWorkspaceDiagnostic: false,
+          diagnostics: new Map(), publishedDiagnostics: new Map(),
+          async didOpenAnd(_uri, _text, callback) { return callback(); },
+          async documentDiagnostic() { await sleep(5); return [typeDiagnostic]; },
+        });
+      }
+      const client = {
+        supportsDocumentDiagnostic: false,
+        supportsWorkspaceDiagnostic: false,
+        diagnostics: new Map(), publishedDiagnostics: new Map(),
+        async didOpenAnd(uri, _text, callback) {
+          await sleep(25);
+          client.publishedDiagnostics.set(uri, [lintDiagnostic]);
+          return callback();
+        },
+      };
+      return fn(client);
+    },
+  });
+  const result = await runtime.diagnostics('file:///workspace', 'file:///bad.ts');
+  assert.deepEqual(result.diagnostics.map((d) => d.code).sort(), [2322, 'lint/noDebugger'].sort());
+  assert.deepEqual(result.servers.sort(), ['biome', 'tsc']);
+});
+
+test('runtime: definition fusion waits for every server', async () => {
+  const runtime = new LspRuntime({ config: { engines: {} } });
+  runtime._getDaemon = async (_workspace, _language, server) => ({ name: server.name });
+  const location = { uri: 'file:///a.ts', range: { start: { line: 0, character: 0 } } };
+  const entries = await runtime._fanOut('w', 'typescript', [
+    { name: 'tsc' }, { name: 'typescript-language-server' },
+  ], 'definition', async (daemon) => {
+    await sleep(daemon.name === 'tsc' ? 1 : 25);
+    return [location];
+  });
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries.map((e) => e.server).sort(), ['tsc', 'typescript-language-server'].sort());
+});
+
+
+test('config: documented lsp-bridge root loads the TypeScript 6 example', () => {
+  const file = new URL('../examples/typescript6.config.yaml', import.meta.url);
+  const cfg = loadConfig(file);
+  const servers = serversFor(cfg, 'typescript', 'diagnostics');
+  assert.deepEqual(servers.map((s) => s.name), ['typescript-language-server', 'biome']);
+  assert.equal(servers[0].command, 'typescript-language-server');
+  assert.equal(servers[0].diagnostics.document, 'push');
+  assert.equal(servers[0].diagnostics.workspace, 'off');
+});
+
+
+test('client: JS and TS documents use their own LSP language IDs', async () => {
+  const notifications = [];
+  const client = new LspClient({
+    connection: { ...stubConnection(async () => ({})), notify: (method, params) => notifications.push({ method, params }) },
+    rootPath: process.cwd(), languageId: 'typescript',
+  });
+  await client.didOpenAnd('file:///a.js', 'const x = 1;', async () => {});
+  await client.didOpenAnd('file:///a.tsx', 'const x = 1;', async () => {});
+  const opened = notifications.filter((n) => n.method === 'textDocument/didOpen');
+  assert.equal(opened[0].params.textDocument.languageId, 'javascript');
+  assert.equal(opened[1].params.textDocument.languageId, 'typescriptreact');
+});
+
+
+test('client: didChange invalidates push results but preserves pull state', () => {
+  const uri = 'file:///bad.ts';
+  const client = new LspClient({
+    connection: stubConnection(async () => ({})), rootPath: process.cwd(), languageId: 'typescript',
+  });
+  client.publishedDiagnostics.set(uri, []);
+  client._pulledDiagnostics.set(uri, [{ code: 1 }]);
+  client._diagnosticResultIds.set(uri, 'r1');
+  client.didChange(uri, 'const x = 1;');
+  assert.equal(client.publishedDiagnostics.has(uri), false);
+  assert.deepEqual(client._pulledDiagnostics.get(uri), [{ code: 1 }]);
+  assert.equal(client._diagnosticResultIds.get(uri), 'r1');
+});
+
+test('runtime: push collection waits for fresh diagnostics instead of returning stale empty', async () => {
+  const diagnostic = { code: 'lint/new', message: 'new error', range: { start: { line: 0, character: 0 } } };
+  const runtime = new LspRuntime({ config: { engines: { typescript: { servers: [
+    { name: 'biome', roles: ['diagnostics'] },
+  ] } } } });
+  runtime._readText = () => 'debugger;';
+  runtime._getDaemon = async () => ({
+    async withBusy(fn) {
+      const client = {
+        supportsDocumentDiagnostic: false, supportsWorkspaceDiagnostic: false,
+        publishedDiagnostics: new Map([['file:///bad.ts', []]]),
+        async didOpenAnd(uri, _text, callback) {
+          client.publishedDiagnostics.delete(uri);
+          setTimeout(() => client.publishedDiagnostics.set(uri, [diagnostic]), 20);
+          return callback();
+        },
+      };
+      return fn(client);
+    },
+  });
+  const result = await runtime.diagnostics('file:///workspace', 'file:///bad.ts');
+  assert.deepEqual(result.diagnostics.map((d) => d.code), ['lint/new']);
+});
+
+test('runtime: document off disables workspace fallback for the same file', async () => {
+  let workspaceCalls = 0;
+  const runtime = new LspRuntime({ config: { engines: { typescript: { servers: [
+    { name: 'x', roles: ['diagnostics'], diagnostics: { document: 'off', workspace: 'auto' } },
+  ] } } } });
+  runtime._readText = () => 'const x = 1;';
+  runtime._getDaemon = async () => ({
+    withBusy: (fn) => fn({
+      supportsDocumentDiagnostic: false, supportsWorkspaceDiagnostic: true,
+      didOpenAnd: async (_uri, _text, callback) => callback(),
+      workspaceDiagnostic: async () => {
+        workspaceCalls++;
+        return { items: [{ uri: 'file:///bad.ts', kind: 'full', items: [{ code: 1 }] }] };
+      },
+    }),
+  });
+  const result = await runtime.diagnostics('file:///workspace', 'file:///bad.ts');
+  assert.deepEqual(result.diagnostics, []);
+  assert.equal(workspaceCalls, 0);
+});
+
+test('launcher: TypeScript native resolver receives Node modules and cache identity follows implementations', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-native-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+    const script = path.join(dir, 'bin', 'tsc.js');
+    const exe = path.join(dir, 'fake.exe');
+    fs.writeFileSync(script, 'export const tsc = true;\n');
+    fs.writeFileSync(exe, 'native');
+    fs.writeFileSync(path.join(dir, 'lib', 'getExePath.js'), `export default ({ fs, module, path, url }) => {
+      if (!fs.existsSync(url.fileURLToPath(import.meta.url))) return null;
+      if (typeof module.createRequire !== 'function') return null;
+      return path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '../fake.exe');
+    };\n`);
+    const plan = await resolveLauncherAsync(script, ['--lsp', '--stdio']);
+    assert.equal(plan.via, 'native');
+    assert.equal(plan.command, exe);
+    assert.deepEqual(plan.argv, ['--lsp', '--stdio']);
+    assert.equal(await resolveServerBinary({ command: script, args: [] }, dir), exe);
+
+    const plainDir = path.join(dir, 'plain');
+    fs.mkdirSync(plainDir);
+    fs.writeFileSync(path.join(plainDir, 'package.json'), '{"type":"module"}');
+    const plain = path.join(plainDir, 'server.mjs');
+    fs.writeFileSync(plain, 'export const server = true;\n');
+    assert.equal(await resolveServerBinary({ command: plain, args: [] }, plainDir), plain,
+      'a Node LSP must be fingerprinted by its entry script, not node.exe');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
