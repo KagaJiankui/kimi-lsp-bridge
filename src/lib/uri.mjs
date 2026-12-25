@@ -41,7 +41,7 @@ export function languageFromUri(uri, overrides = {}) {
   const base = path.basename(p).toLowerCase();
   switch (ext) {
     case '.py': return 'python';
-    case '.ts': case '.tsx': case '.js': case '.jsx': case '.mjs': case '.cjs': return 'typescript';
+    case '.ts': case '.tsx': case '.mts': case '.cts': case '.js': case '.jsx': case '.mjs': case '.cjs': return 'typescript';
     case '.rs': return 'rust';
     case '.md': case '.markdown': return 'markdown';
     case '.toml': return 'toml';

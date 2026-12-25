@@ -10,11 +10,13 @@
 //              /d /s /c (only used when a wrapper cannot be decomposed).
 'use strict';
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as nodeModule from 'node:module';
+import * as url from 'node:url';
 
 const WIN = process.platform === 'win32';
+const NODE_MODULES = { fs, module: nodeModule, path, url };
 
 /** Quote one argument for a Windows command line. */
 export function quoteWinArg(arg) {
@@ -315,8 +317,8 @@ async function resolveForwardedNative(scriptPath, depth = 0) {
       const candidate = path.join(pkgRoot, rel);
       if (!fs.existsSync(candidate)) continue;
       try {
-        const mod = await import(pathToFileURL(candidate).href);
-        const exe = mod.default ? mod.default() : (mod.getExePath?.() ?? null);
+        const mod = await import(url.pathToFileURL(candidate).href);
+        const exe = mod.default ? mod.default(NODE_MODULES) : (mod.getExePath?.(NODE_MODULES) ?? null);
         if (typeof exe === 'string' && /\.exe$/i.test(exe) && fs.existsSync(exe)) {
           return { command: exe, prefixArgs: [] };
         }
