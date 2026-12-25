@@ -3,10 +3,31 @@
 // for correctness across agent edits (version-number + full resync).
 'use strict';
 
+import path from 'node:path';
 import { JsonRpcConnection } from '../../lib/connection.mjs';
-import { pathToUri } from '../../lib/uri.mjs';
+import { pathToUri, uriToPath } from '../../lib/uri.mjs';
 
 const FULL_SYNC = 1;
+
+function documentLanguageId(uri, fallback) {
+  if (fallback !== 'typescript') return fallback;
+  switch (path.extname(uriToPath(uri)).toLowerCase()) {
+    case '.js': case '.mjs': case '.cjs': return 'javascript';
+    case '.jsx': return 'javascriptreact';
+    case '.tsx': return 'typescriptreact';
+    default: return fallback;
+  }
+}
+
+export const CLIENT_DIAGNOSTIC_CAPABILITIES = {
+  textDocument: {
+    publishDiagnostics: { relatedInformation: true, versionSupport: false },
+    diagnostic: { dynamicRegistration: false, relatedDocumentSupport: false },
+  },
+  workspace: {
+    diagnostics: { refreshSupport: true },
+  },
+};
 
 export class LspClient {
   /**
@@ -24,7 +45,10 @@ export class LspClient {
     this.languageId = languageId;
     this.capabilities = {};      // server capabilities (from initialize result)
     this.serverInfo = null;
-    this.diagnostics = new Map(); // uri -> array
+    this.diagnostics = new Map(); // uri -> latest array, used by codeAction
+    this.publishedDiagnostics = new Map(); // uri -> publishDiagnostics only
+    this._pulledDiagnostics = new Map(); // uri -> textDocument/diagnostic only
+    this._diagnosticResultIds = new Map(); // uri -> previousResultId
     this._registrations = new Map(); // id -> registration (dynamic capability tracking)
     this._version = 0;
     this._openDocs = new Map();   // uri -> { version }
@@ -66,14 +90,14 @@ export class LspClient {
       capabilities: {
         textDocument: {
           synchronization: { didSave: true, dynamicRegistration: false },
-          publishDiagnostics: { relatedInformation: true, versionSupport: false },
           hover: { contentFormat: ['markdown', 'plaintext'] },
           completion: { completionItem: { snippetSupport: false } },
+          ...CLIENT_DIAGNOSTIC_CAPABILITIES.textDocument,
         },
         workspace: {
           configuration: true,
           workspaceFolders: true,
-          diagnostics: { refreshSupport: true },
+          ...CLIENT_DIAGNOSTIC_CAPABILITIES.workspace,
         },
       },
       initializationOptions: this.initializationOptions,
@@ -86,9 +110,15 @@ export class LspClient {
     return result;
   }
 
+  get supportsDocumentDiagnostic() {
+    const caps = this.capabilities;
+    return Boolean(caps?.diagnosticProvider || caps?.textDocument?.diagnosticProvider);
+  }
+
   get supportsWorkspaceDiagnostic() {
-    const cd = this.capabilities?.workspace?.diagnostics;
-    return cd?.supported === true || typeof cd === 'object';
+    const caps = this.capabilities;
+    const dp = caps?.diagnosticProvider || caps?.textDocument?.diagnosticProvider;
+    return dp?.workspaceDiagnostics === true;
   }
 
   get supportsCallHierarchy() {
@@ -96,12 +126,12 @@ export class LspClient {
       || Boolean(this.capabilities?.textDocument?.callHierarchy);
   }
 
-  async _ensureOpen(uri, text) {
+  async _ensureOpen(uri, text, languageId = this.languageId) {
     if (!this._openDocs.has(uri)) {
       this._openDocs.set(uri, { version: ++this._version });
       this.conn.notify('textDocument/didOpen', {
         textDocument: {
-          uri, languageId: this.languageId, version: this._version, text,
+          uri, languageId, version: this._version, text,
         },
       });
     }
@@ -110,6 +140,9 @@ export class LspClient {
   didChange(uri, text) {
     const v = ++this._version;
     this._openDocs.set(uri, { version: v });
+    // Invalidate only the push buffer: listeners must see a publish for this
+    // round, while pulled results/resultIds stay valid for LSP unchanged.
+    this.publishedDiagnostics.delete(uri);
     this.conn.notify('textDocument/didChange', {
       textDocument: { uri, version: v },
       contentChanges: [{ text }],
@@ -119,11 +152,12 @@ export class LspClient {
   didClose(uri) {
     if (this._openDocs.delete(uri)) {
       this.conn.notify('textDocument/didClose', { textDocument: { uri } });
+      this._diagnosticResultIds.delete(uri);
     }
   }
 
   async didOpenAnd(uri, text, fn) {
-    await this._ensureOpen(uri, text);
+    await this._ensureOpen(uri, text, documentLanguageId(uri, this.languageId));
     // Refresh to full text in case a prior agent edit desynced the buffer.
     this.didChange(uri, text);
     return fn();
@@ -131,7 +165,10 @@ export class LspClient {
 
   _onPublishDiagnostics(params) {
     const list = Array.isArray(params?.diagnostics) ? params.diagnostics : [];
-    if (params?.uri) this.diagnostics.set(params.uri, list);
+    if (params?.uri) {
+      this.publishedDiagnostics.set(params.uri, list);
+      this.diagnostics.set(params.uri, list);
+    }
   }
 
   // ---- typed queries ----
@@ -163,6 +200,22 @@ export class LspClient {
   prepareRename(uri, position) { return this.conn.request('textDocument/prepareRename', { textDocument: { uri }, position }); }
   rename(uri, position, newName) {
     return this.conn.request('textDocument/rename', { textDocument: { uri }, position, newName });
+  }
+  async documentDiagnostic(uri) {
+    const params = { textDocument: { uri } };
+    const previousResultId = this._diagnosticResultIds.get(uri);
+    if (previousResultId != null) params.previousResultId = previousResultId;
+    const res = await this.conn.request('textDocument/diagnostic', params);
+    if (!res || res.kind === 'unchanged') {
+      if (res?.resultId != null) this._diagnosticResultIds.set(uri, res.resultId);
+      return this._pulledDiagnostics.get(uri) ?? [];
+    }
+    const items = Array.isArray(res.items) ? res.items : [];
+    this._pulledDiagnostics.set(uri, items);
+    this.diagnostics.set(uri, items);
+    if (res.resultId != null) this._diagnosticResultIds.set(uri, res.resultId);
+    else this._diagnosticResultIds.delete(uri);
+    return items;
   }
   workspaceDiagnostic() {
     return this.conn.request('workspace/diagnostic', { previousResultIds: [] });
