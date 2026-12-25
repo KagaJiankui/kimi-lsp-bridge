@@ -1,0 +1,22 @@
+# TypeScript 6 custom configuration.
+# Install: npm install -g typescript-language-server typescript@6
+# Copy the lsp-bridge section into ~/.kimi-code/lsp-bridge/config.yaml.
+lsp-bridge:
+  engines:
+    typescript:
+      servers:
+        - name: typescript-language-server
+          command: typescript-language-server
+          args: [--stdio]
+          roles: [definition, type_definition, references, hover, diagnostics, type_inference, completion, code_action]
+          priority: 1
+          diagnostics:
+            document: push
+            workspace: off
+        - name: biome
+          command: biome
+          args: [lsp-proxy]
+          roles: [diagnostics, lint, format, code_action]
+          priority: 2
+      lint_default: biome
+      format_default: biome

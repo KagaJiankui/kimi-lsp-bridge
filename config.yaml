@@ -30,15 +30,15 @@ lsp-bridge:
 
     typescript:
       servers:
-        - name: tsgo
-          command: tsgo
-          args: [--lsp, -stdio]
+        - name: tsc
+          command: tsc
+          args: [--lsp, --stdio]
           roles: [definition, type_definition, references, hover, diagnostics, type_inference]
           priority: 1
         - name: biome
           command: biome
           args: [lsp-proxy]
-          roles: [lint, format, code_action]
+          roles: [diagnostics, lint, format, code_action]
           priority: 2
       lint_default: biome
       format_default: biome

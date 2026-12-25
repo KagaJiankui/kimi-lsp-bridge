@@ -34,7 +34,9 @@
 
 ## 配置
 
-`~/.kimi-code/lsp-bridge/config.yaml`（缺失则用内置默认，模板见仓库根 `config.yaml`）。`models` 三件套留空 → 确定性降级，核心功能全部可用。
+`~/.kimi-code/lsp-bridge/config.yaml`（缺失则用内置默认，模板见仓库根 `config.yaml`）。默认 JS/TS 服务器为 TypeScript 7 的 `tsc --lsp --stdio`，Biome 与类型服务器的诊断统一融合。TypeScript 6 项目可使用 `examples/typescript6.config.yaml` 中的 `typescript-language-server` 自定义配置。`models` 三件套留空 → 确定性降级，核心功能全部可用。
+
+诊断通道默认按服务器能力自动协商，也可在服务器条目下覆盖：`diagnostics: { document: auto|pull|push|both|off, workspace: auto|pull|off }`。能力探测缓存同时校验二进制内容、启动参数、初始化选项和客户端诊断能力。
 
 ### Python 环境（venv / uv / conda）
 

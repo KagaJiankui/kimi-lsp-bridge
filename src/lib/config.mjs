@@ -30,11 +30,11 @@ export const DEFAULT_ENGINES = {
   },
   typescript: {
     servers: [
-      { name: 'tsgo', command: 'tsgo', args: ['--lsp', '-stdio'],
+      { name: 'tsc', command: 'tsc', args: ['--lsp', '--stdio'],
         roles: ['definition', 'type_definition', 'references', 'hover', 'diagnostics', 'type_inference'],
         priority: 1 },
       { name: 'biome', command: 'biome', args: ['lsp-proxy'],
-        roles: ['lint', 'format', 'code_action'], priority: 2 },
+        roles: ['diagnostics', 'lint', 'format', 'code_action'], priority: 2 },
     ],
     lint_default: 'biome', format_default: 'biome',
   },
@@ -82,7 +82,8 @@ export function loadConfig(filePath = CONFIG_PATH()) {
   let user = {};
   try {
     const text = fs.readFileSync(filePath, 'utf8');
-    user = parseYaml(text);
+    const parsed = parseYaml(text);
+    user = parsed['lsp-bridge'] ?? parsed;
   } catch {
     user = {};
   }
